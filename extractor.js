@@ -43,6 +43,95 @@
     token = '162182|7W3b0pLLSRIOkX7jGni9I4CI9VWrjpDCMCP5SnPj75aa09af';
   }
 
+  // --- API fetch helper -----------------------------------------------------
+  // The API (behind Cloudflare) rejects requests whose Origin is the apex
+  // https://bassthalk.com with HTTP 520 and no CORS headers, so a normal fetch
+  // from the course page fails with "CORS Missing Allow Origin". Requests with
+  // Origin: null succeed, so we fall back to fetching inside a sandboxed iframe
+  // (opaque origin => browser sends Origin: null) and post the result back.
+  function bridgeFetch(url, headers) {
+    return new Promise((resolve, reject) => {
+      const id = 'api_' + Math.random().toString(36).slice(2) + Date.now();
+      const safe = (v) => JSON.stringify(v).replace(/</g, '\\u003c');
+      const iframe = document.createElement('iframe');
+      iframe.setAttribute('sandbox', 'allow-scripts');
+      iframe.style.display = 'none';
+
+      const script =
+        '<script>(function(){var id=' + safe(id) + ';' +
+        'fetch(' + safe(url) + ',{headers:' + safe(headers) + '})' +
+        '.then(function(r){return r.text().then(function(t){return {ok:r.ok,status:r.status,text:t};});})' +
+        '.then(function(out){parent.postMessage({__apiBridge:id,out:out},"*");})' +
+        '.catch(function(e){parent.postMessage({__apiBridge:id,err:String(e&&e.message||e)},"*");});' +
+        '})();<\/script>';
+      iframe.srcdoc = '<!doctype html><html><body>' + script + '</body></html>';
+
+      let timer;
+      const cleanup = () => {
+        clearTimeout(timer);
+        window.removeEventListener('message', onMessage);
+        if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+      };
+      const onMessage = (ev) => {
+        if (ev.source !== iframe.contentWindow) return;
+        const d = ev.data;
+        if (!d || d.__apiBridge !== id) return;
+        cleanup();
+        if (d.err) return reject(new Error(d.err));
+        let data = null;
+        try { data = JSON.parse(d.out.text); } catch (e) {}
+        resolve({ ok: d.out.ok, status: d.out.status, data: data });
+      };
+      window.addEventListener('message', onMessage);
+      timer = setTimeout(() => {
+        cleanup();
+        reject(new Error('Request timed out'));
+      }, 25000);
+      document.documentElement.appendChild(iframe);
+    });
+  }
+
+  async function apiGet(url, headers) {
+    // On the apex domain the API always answers 520 to the page origin, so go
+    // straight to the sandboxed bridge there instead of waiting on a CORS error.
+    const isApex = !host.includes('fullmark') && host === 'bassthalk.com';
+    let lastStatus = 0;
+    let lastErr = null;
+
+    if (!isApex) {
+      try {
+        const ac = new AbortController();
+        const timeoutId = setTimeout(() => ac.abort(), 15000);
+        let res;
+        try {
+          res = await fetch(url, { headers, signal: ac.signal });
+        } finally {
+          clearTimeout(timeoutId);
+        }
+        if (res.ok || res.status === 401 || res.status === 404) {
+          let data = null;
+          try { data = await res.json(); } catch (e) {}
+          return { ok: res.ok, status: res.status, data: data };
+        }
+        lastStatus = res.status;
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const r = await bridgeFetch(url, headers);
+        if (r.ok || r.status === 401 || r.status === 404) return r;
+        lastStatus = r.status;
+      } catch (e) {
+        lastErr = e;
+      }
+      if (attempt < 2) await new Promise((r) => setTimeout(r, 1500 * (attempt + 1)));
+    }
+    return { ok: false, status: lastStatus, data: null, error: lastErr };
+  }
+
   const match = window.location.href.match(/(?:course|sellables)\/(\d+)/);
   if (!match) {
     alert("تعذر تحديد رقم الكورس من رابط الصفحة الحالية. تأكد من أنك داخل صفحة كورس.");
@@ -97,11 +186,9 @@
   document.getElementById('close-pdf-menu').onclick = () => container.remove();
 
   try {
-    const res = await fetch(`${apiBaseUrl}/api/sellables/${courseId}?with_content=1`, {
-      headers: { 
-        'Authorization': `Bearer ${token}`, 
-        'Accept': 'application/json' 
-      }
+    const res = await apiGet(`${apiBaseUrl}/api/sellables/${courseId}?with_content=1`, {
+      'Authorization': `Bearer ${token}`,
+      'Accept': 'application/json'
     });
 
     if (res.status === 401) {
@@ -109,8 +196,13 @@
       statusEl.style.color = "#f38ba8";
       return;
     }
+    if (!res.ok || !res.data) {
+      statusEl.textContent = `خطأ ${res.status || ''}: تعذر جلب بيانات الكورس، حاول مرة أخرى بعد قليل.`;
+      statusEl.style.color = "#f38ba8";
+      return;
+    }
 
-    const data = await res.json();
+    const data = res.data;
     const sections = data.sections || [];
     const allBookItems = [];
 
@@ -146,13 +238,11 @@
       statusEl.textContent = `جاري تجهيز الكتب... (${i + 1}/${allBookItems.length})`;
 
       try {
-        const detailRes = await fetch(`${apiBaseUrl}/api/sellables/course/${courseId}/sections/${item.sectionId}/sectionables/${item.itemId}`, {
-          headers: { 
-            'Authorization': `Bearer ${token}`, 
-            'Accept': 'application/json' 
-          }
+        const detailRes = await apiGet(`${apiBaseUrl}/api/sellables/course/${courseId}/sections/${item.sectionId}/sectionables/${item.itemId}`, {
+          'Authorization': `Bearer ${token}`,
+          'Accept': 'application/json'
         });
-        const detailData = await detailRes.json();
+        const detailData = detailRes.data || {};
         const source = detailData.sectionable?.source || detailData.source;
 
         if (source) {
