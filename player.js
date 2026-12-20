@@ -129,12 +129,25 @@
     return { ok: false, status: lastStatus, data: null, error: lastErr };
   }
 
-  const match = window.location.href.match(/(?:course|sellables)\/(\d+)/);
-  if (!match) {
-    alert("تعذر تحديد رقم الكورس من رابط الصفحة الحالية. تأكد من أنك داخل صفحة كورس.");
-    return;
+  // --- Manual JSON fallback -------------------------------------------------
+  // Accepts the raw response of /api/sellables/<id>?with_content=1 (also works
+  // with a {data: ...} wrapper or a single-element array).
+  function parseCourseJson(text) {
+    let d;
+    try {
+      d = JSON.parse(text);
+    } catch (e) {
+      throw new Error('JSON غير صالح: ' + e.message);
+    }
+    if (Array.isArray(d)) d = d[0];
+    if (d && !Array.isArray(d.sections) && d.data && Array.isArray(d.data.sections)) {
+      d = d.data;
+    }
+    if (!d || !Array.isArray(d.sections)) {
+      throw new Error('الـ JSON يجب أن يحتوي على sections (رد الكورس من API)');
+    }
+    return d;
   }
-  const courseId = match[1];
 
   // The Inkrypt player SDK refuses non-Chrome browsers (error x106) based on
   // navigator.userAgent. We present a Chrome UA before loading it so the
@@ -259,6 +272,9 @@
     });
   }
 
+  const match = window.location.href.match(/(?:course|sellables)\/(\d+)/);
+  const initialCourseId = match ? match[1] : null;
+
   const existing = document.getElementById('video-dynamic-player');
   if (existing) existing.remove();
 
@@ -268,16 +284,24 @@
     position: fixed; bottom: 20px; right: 20px; z-index: 999999;
     background: #1e1e2e; color: #cdd6f4; border: 1px solid #45475a;
     border-radius: 12px; padding: 16px; width: 680px; box-shadow: 0 10px 25px rgba(0,0,0,0.5);
-    font-family: system-ui, sans-serif; direction: rtl;
+    font-family: system-ui, sans-serif; direction: rtl; box-sizing: border-box;
   `;
 
   container.innerHTML = `
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
-      <strong style="font-size:14px; color:#74c7ec;">🎬 مشغل الفيديوهات (الكورس #${courseId})</strong>
+      <strong id="video-title" style="font-size:14px; color:#74c7ec;">🎬 مشغل الفيديوهات (الكورس #${initialCourseId || 'يدوي'})</strong>
       <button id="video-close-btn" style="background:none; border:none; color:#a6adc8; cursor:pointer; font-size:16px;">✕</button>
     </div>
 
     <div id="video-status" style="font-size:12px; color:#a6adc8; margin-bottom:10px;">جاري جلب قائمة الفيديوهات...</div>
+
+    <details id="manual-json-details" style="margin-bottom:10px; font-size:12px;">
+      <summary style="cursor:pointer; color:#f9e2af;">📋 قراءة JSON يدوياً (احتياطي)</summary>
+      <textarea id="manual-json-input" placeholder="الصق JSON الكورس هنا (رد /api/sellables/ID?with_content=1)"
+        style="width:100%; height:100px; margin-top:6px; padding:6px; box-sizing:border-box; border-radius:6px; background:#313244; color:#cdd6f4; border:1px solid #45475a; font-size:11px; direction:ltr; resize:vertical;"></textarea>
+      <button id="manual-json-apply" style="margin-top:6px; width:100%; padding:6px; border-radius:6px; background:#f9e2af; color:#11111b; border:none; font-weight:bold; cursor:pointer;">استخدام JSON اليدوي</button>
+      <div id="manual-json-msg" style="margin-top:4px; font-size:11px; color:#a6adc8;"></div>
+    </details>
 
     <label style="font-size:12px; color:#bac2de; display:block; margin-bottom:4px;">القسم:</label>
     <select id="video-section-filter" disabled style="width:100%; padding:8px; border-radius:6px; background:#313244; color:#cdd6f4; border:1px solid #45475a; margin-bottom:10px; outline:none;">
@@ -307,35 +331,47 @@
   document.body.appendChild(container);
 
   const statusEl = document.getElementById('video-status');
+  const titleEl = document.getElementById('video-title');
   const sectionSelect = document.getElementById('video-section-filter');
   const videoSelect = document.getElementById('video-dropdown');
   const playBtn = document.getElementById('video-play-btn');
   const playerBox = document.getElementById('video-player-box');
   const playerFrame = document.getElementById('video-player-frame');
+  const manualDetails = document.getElementById('manual-json-details');
+  const manualInput = document.getElementById('manual-json-input');
+  const manualApply = document.getElementById('manual-json-apply');
+  const manualMsg = document.getElementById('manual-json-msg');
 
   document.getElementById('video-close-btn').onclick = () => container.remove();
 
-  const videos = [];
+  let activeCourseId = initialCourseId;
 
-  try {
-    const res = await apiGet(`${apiBaseUrl}/api/sellables/${courseId}?with_content=1`, {
-      'Authorization': `Bearer ${token}`,
-      'Accept': 'application/json'
-    });
+  function showStatus(text, color) {
+    statusEl.textContent = text;
+    statusEl.style.color = color || '#a6adc8';
+  }
 
-    if (res.status === 401) {
-      statusEl.textContent = "خطأ 401: التوكين غير صالح أو منتهي الصلاحية.";
-      statusEl.style.color = "#f38ba8";
-      return;
-    }
-    if (!res.ok || !res.data) {
-      statusEl.textContent = `خطأ ${res.status || ''}: تعذر جلب بيانات الكورس، حاول مرة أخرى بعد قليل.`;
-      statusEl.style.color = "#f38ba8";
-      return;
-    }
+  function resetUi() {
+    sectionSelect.innerHTML = '<option value="all">كل الأقسام</option>';
+    videoSelect.innerHTML = '<option value="">اختر الفيديو...</option>';
+    videoSelect.disabled = true;
+    playBtn.disabled = true;
+    playBtn.style.opacity = '0.5';
+    playerBox.style.display = 'none';
+    playerFrame.src = 'about:blank';
+    const inkBox = document.getElementById('video-ink-box');
+    if (inkBox) inkBox.style.display = 'none';
+    const inkContainer = document.getElementById('video-ink-container');
+    if (inkContainer) inkContainer.innerHTML = '';
+  }
 
-    const data = res.data;
+  function loadVideosFromData(data, cid) {
+    activeCourseId = String(cid || data.id || '');
+    titleEl.textContent = `🎬 مشغل الفيديوهات (الكورس #${data.id || activeCourseId || 'يدوي'})`;
+    resetUi();
+
     const sections = data.sections || [];
+    const videos = [];
 
     sections.forEach(sec => {
       const secOpt = document.createElement('option');
@@ -348,7 +384,7 @@
         if (item.sectionable_type === 'video') {
           videos.push({
             id: item.id,
-            sectionId: sec.id,
+            sectionId: item.section_id || sec.id,
             sectionName: sec.name,
             name: item.sectionable?.name || item.title || `فيديو ${item.id}`
           });
@@ -357,8 +393,7 @@
     });
 
     if (videos.length === 0) {
-      statusEl.textContent = "لم يتم العثور على أية فيديوهات في هذا الكورس.";
-      statusEl.style.color = "#f38ba8";
+      showStatus("لم يتم العثور على أية فيديوهات في هذا الكورس.", "#f38ba8");
       return;
     }
 
@@ -384,8 +419,7 @@
     sectionSelect.disabled = false;
     populateVideosDropdown('all');
 
-    statusEl.textContent = `جاهز! تم العثور على ${videos.length} فيديو في ${sections.length} قسم.`;
-    statusEl.style.color = '#a6e3a1';
+    showStatus(`جاهز! تم العثور على ${videos.length} فيديو في ${sections.length} قسم.`, '#a6e3a1');
 
     sectionSelect.onchange = (e) => populateVideosDropdown(e.target.value);
 
@@ -404,23 +438,21 @@
       playerFrame.src = 'about:blank';
       document.getElementById('video-ink-box').style.display = 'none';
       document.getElementById('video-ink-container').innerHTML = '';
-      statusEl.textContent = `جاري جلب بيانات الفيديو: ${video.name}`;
-      statusEl.style.color = '#a6adc8';
+      showStatus(`جاري جلب بيانات الفيديو: ${video.name}`, '#a6adc8');
 
       try {
-        const detailRes = await apiGet(`${apiBaseUrl}/api/sellables/course/${courseId}/sections/${video.sectionId}/sectionables/${video.id}`, {
+        if (!activeCourseId) throw new Error('لا يوجد رقم كورس لجلب بيانات الفيديو.');
+        const detailRes = await apiGet(`${apiBaseUrl}/api/sellables/course/${activeCourseId}/sections/${video.sectionId}/sectionables/${video.id}`, {
           'Authorization': `Bearer ${token}`,
           'Accept': 'application/json'
         });
 
         if (detailRes.status === 401) {
-          statusEl.textContent = "خطأ 401: التوكين غير صالح أو منتهي الصلاحية.";
-          statusEl.style.color = "#f38ba8";
+          showStatus("خطأ 401: التوكين غير صالح أو منتهي الصلاحية.", "#f38ba8");
           return;
         }
         if (!detailRes.ok || !detailRes.data) {
-          statusEl.textContent = `خطأ ${detailRes.status || ''}: تعذر فتح هذا الفيديو (ربما غير متاح بعد).`;
-          statusEl.style.color = "#f38ba8";
+          showStatus(`خطأ ${detailRes.status || ''}: تعذر فتح هذا الفيديو (ربما غير متاح بعد).`, "#f38ba8");
           return;
         }
 
@@ -435,13 +467,11 @@
           playerFrame.src = `https://www.youtube.com/embed/${encodeURIComponent(source)}?autoplay=1&rel=0`;
           playerFrame.allow = 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share';
           playerBox.style.display = 'block';
-          statusEl.textContent = '✅ يتم الآن تشغيل الفيديو (YouTube).';
-          statusEl.style.color = '#a6e3a1';
+          showStatus('✅ يتم الآن تشغيل الفيديو (YouTube).', '#a6e3a1');
         } else if (platform === 'ink') {
           const otpVal = otp && otp.otp;
           if (!otpVal || !source) {
-            statusEl.textContent = "لم يتم العثور على بيانات التشغيل (OTP). الفيديو قد يكون مقفلاً.";
-            statusEl.style.color = "#f38ba8";
+            showStatus("لم يتم العثور على بيانات التشغيل (OTP). الفيديو قد يكون مقفلاً.", "#f38ba8");
             return;
           }
           playInkrypt({ source }, otp);
@@ -450,31 +480,69 @@
           const otpVal = otp && otp.otp;
           const playbackInfo = otp && (otp.playbackInfo || otp.overrideInfo || '');
           if (!otpVal || !playbackInfo) {
-            statusEl.textContent = "لم يتم العثور على بيانات التشغيل (OTP). الفيديو قد يكون مقفلاً.";
-            statusEl.style.color = "#f38ba8";
+            showStatus("لم يتم العثور على بيانات التشغيل (OTP). الفيديو قد يكون مقفلاً.", "#f38ba8");
             return;
           }
           const src = `https://player.vdocipher.com/v2/?otp=${encodeURIComponent(otpVal)}&playbackInfo=${encodeURIComponent(playbackInfo)}`;
           playerFrame.allow = 'encrypted-media; autoplay; picture-in-picture';
           playerFrame.src = src;
           playerBox.style.display = 'block';
-          statusEl.textContent = '✅ يتم الآن تشغيل الفيديو.';
-          statusEl.style.color = '#a6e3a1';
+          showStatus('✅ يتم الآن تشغيل الفيديو.', '#a6e3a1');
         }
       } catch (err) {
         console.error("Error loading video:", err);
-        statusEl.textContent = err.message || "حدث خطأ أثناء تجهيز الفيديو.";
-        statusEl.style.color = "#f38ba8";
+        showStatus(err.message || "حدث خطأ أثناء تجهيز الفيديو.", "#f38ba8");
       } finally {
         playBtn.disabled = false;
         playBtn.style.opacity = '1';
         playBtn.textContent = "تشغيل الفيديو";
       }
     };
-
-  } catch (err) {
-    console.error("Fetch error:", err);
-    statusEl.textContent = "حدث خطأ أثناء جلب بيانات الكورس.";
-    statusEl.style.color = "#f38ba8";
   }
+
+  manualApply.onclick = () => {
+    manualMsg.textContent = '';
+    try {
+      const data = parseCourseJson(manualInput.value);
+      manualMsg.textContent = '✅ تم قراءة JSON بنجاح.';
+      manualMsg.style.color = '#a6e3a1';
+      manualDetails.open = false;
+      loadVideosFromData(data, data.id || activeCourseId);
+    } catch (err) {
+      manualMsg.textContent = '❌ ' + (err.message || String(err));
+      manualMsg.style.color = '#f38ba8';
+    }
+  };
+
+  (async () => {
+    if (!initialCourseId) {
+      showStatus("لم يتم العثور على رقم الكورس في الرابط. الصق JSON الكورس يدوياً من الأسفل.", "#f9e2af");
+      manualDetails.open = true;
+      return;
+    }
+
+    try {
+      const res = await apiGet(`${apiBaseUrl}/api/sellables/${initialCourseId}?with_content=1`, {
+        'Authorization': `Bearer ${token}`,
+        'Accept': 'application/json'
+      });
+
+      if (res.status === 401) {
+        showStatus("خطأ 401: التوكين غير صالح أو منتهي الصلاحية. الصق JSON يدوياً من الأسفل إن أردت.", "#f38ba8");
+        manualDetails.open = true;
+        return;
+      }
+      if (!res.ok || !res.data) {
+        showStatus(`خطأ ${res.status || ''}: تعذر جلب بيانات الكورس. يمكنك لصق JSON يدوياً من الأسفل.`, "#f9e2af");
+        manualDetails.open = true;
+        return;
+      }
+
+      loadVideosFromData(res.data, initialCourseId);
+    } catch (err) {
+      console.error("Fetch error:", err);
+      showStatus("حدث خطأ أثناء جلب بيانات الكورس. يمكنك لصق JSON يدوياً من الأسفل.", "#f9e2af");
+      manualDetails.open = true;
+    }
+  })();
 })();

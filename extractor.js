@@ -132,12 +132,28 @@
     return { ok: false, status: lastStatus, data: null, error: lastErr };
   }
 
-  const match = window.location.href.match(/(?:course|sellables)\/(\d+)/);
-  if (!match) {
-    alert("تعذر تحديد رقم الكورس من رابط الصفحة الحالية. تأكد من أنك داخل صفحة كورس.");
-    return;
+  // --- Manual JSON fallback -------------------------------------------------
+  // Accepts the raw response of /api/sellables/<id>?with_content=1 (also works
+  // with a {data: ...} wrapper or a single-element array).
+  function parseCourseJson(text) {
+    let d;
+    try {
+      d = JSON.parse(text);
+    } catch (e) {
+      throw new Error('JSON غير صالح: ' + e.message);
+    }
+    if (Array.isArray(d)) d = d[0];
+    if (d && !Array.isArray(d.sections) && d.data && Array.isArray(d.data.sections)) {
+      d = d.data;
+    }
+    if (!d || !Array.isArray(d.sections)) {
+      throw new Error('الـ JSON يجب أن يحتوي على sections (رد الكورس من API)');
+    }
+    return d;
   }
-  const courseId = match[1];
+
+  const match = window.location.href.match(/(?:course|sellables)\/(\d+)/);
+  const initialCourseId = match ? match[1] : null;
 
   const existing = document.getElementById('pdf-dynamic-selector');
   if (existing) existing.remove();
@@ -148,16 +164,24 @@
     position: fixed; bottom: 20px; right: 20px; z-index: 999999;
     background: #1e1e2e; color: #cdd6f4; border: 1px solid #45475a;
     border-radius: 12px; padding: 16px; width: 360px; box-shadow: 0 10px 25px rgba(0,0,0,0.5);
-    font-family: system-ui, sans-serif; direction: rtl;
+    font-family: system-ui, sans-serif; direction: rtl; box-sizing: border-box;
   `;
 
   container.innerHTML = `
     <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
-      <strong style="font-size:14px; color:#89b4fa;">📚 كاشف الكتب (الكورس #${courseId})</strong>
+      <strong id="pdf-title" style="font-size:14px; color:#89b4fa;">📚 كاشف الكتب (الكورس #${initialCourseId || 'يدوي'})</strong>
       <button id="close-pdf-menu" style="background:none; border:none; color:#a6adc8; cursor:pointer; font-size:16px;">✕</button>
     </div>
     
     <div id="pdf-status" style="font-size:12px; color:#a6adc8; margin-bottom:10px;">جاري جلب قائمة المحاضرات...</div>
+
+    <details id="manual-json-details" style="margin-bottom:10px; font-size:12px;">
+      <summary style="cursor:pointer; color:#f9e2af;">📋 قراءة JSON يدوياً (احتياطي)</summary>
+      <textarea id="manual-json-input" placeholder="الصق JSON الكورس هنا (رد /api/sellables/ID?with_content=1)"
+        style="width:100%; height:100px; margin-top:6px; padding:6px; box-sizing:border-box; border-radius:6px; background:#313244; color:#cdd6f4; border:1px solid #45475a; font-size:11px; direction:ltr; resize:vertical;"></textarea>
+      <button id="manual-json-apply" style="margin-top:6px; width:100%; padding:6px; border-radius:6px; background:#f9e2af; color:#11111b; border:none; font-weight:bold; cursor:pointer;">استخدام JSON اليدوي</button>
+      <div id="manual-json-msg" style="margin-top:4px; font-size:11px; color:#a6adc8;"></div>
+    </details>
 
     <label style="font-size:12px; color:#bac2de; display:block; margin-bottom:4px;">المحاضرة / القسم:</label>
     <select id="section-filter" disabled style="width:100%; padding:8px; border-radius:6px; background:#313244; color:#cdd6f4; border:1px solid #45475a; margin-bottom:10px; outline:none;">
@@ -178,31 +202,38 @@
   document.body.appendChild(container);
 
   const statusEl = document.getElementById('pdf-status');
+  const titleEl = document.getElementById('pdf-title');
   const sectionSelect = document.getElementById('section-filter');
   const bookSelect = document.getElementById('pdf-dropdown');
   const openBtn = document.getElementById('open-pdf-btn');
   const openAllBtn = document.getElementById('open-all-btn');
+  const manualDetails = document.getElementById('manual-json-details');
+  const manualInput = document.getElementById('manual-json-input');
+  const manualApply = document.getElementById('manual-json-apply');
+  const manualMsg = document.getElementById('manual-json-msg');
 
-  document.getElementById('close-pdf-menu').onclick = () => container.remove();
+  let activeCourseId = initialCourseId;
 
-  try {
-    const res = await apiGet(`${apiBaseUrl}/api/sellables/${courseId}?with_content=1`, {
-      'Authorization': `Bearer ${token}`,
-      'Accept': 'application/json'
-    });
+  function showStatus(text, color) {
+    statusEl.textContent = text;
+    statusEl.style.color = color || '#a6adc8';
+  }
 
-    if (res.status === 401) {
-      statusEl.textContent = "خطأ 401: التوكين غير صالح أو منتهي الصلاحية.";
-      statusEl.style.color = "#f38ba8";
-      return;
-    }
-    if (!res.ok || !res.data) {
-      statusEl.textContent = `خطأ ${res.status || ''}: تعذر جلب بيانات الكورس، حاول مرة أخرى بعد قليل.`;
-      statusEl.style.color = "#f38ba8";
-      return;
-    }
+  function resetUi() {
+    sectionSelect.innerHTML = '<option value="all">كل الأقسام</option>';
+    bookSelect.innerHTML = '<option value="">اختر الكتاب...</option>';
+    bookSelect.disabled = true;
+    openBtn.disabled = true;
+    openAllBtn.disabled = true;
+    openBtn.style.opacity = '0.5';
+    openAllBtn.style.opacity = '0.5';
+  }
 
-    const data = res.data;
+  async function loadBooksFromData(data, cid) {
+    activeCourseId = String(cid || data.id || '');
+    titleEl.textContent = `📚 كاشف الكتب (الكورس #${data.id || activeCourseId || 'يدوي'})`;
+    resetUi();
+
     const sections = data.sections || [];
     const allBookItems = [];
 
@@ -216,34 +247,38 @@
       sectionables.forEach(item => {
         if (item.sectionable_type === 'book') {
           allBookItems.push({
-            sectionId: sec.id,
+            sectionId: item.section_id || sec.id,
             itemId: item.id,
-            name: item.sectionable?.name || item.title || `كتاب ${item.id}`
+            name: item.sectionable?.name || item.title || `كتاب ${item.id}`,
+            source: item.sectionable?.source || item.source || null
           });
         }
       });
     });
 
     if (allBookItems.length === 0) {
-      statusEl.textContent = "لم يتم العثور على أية كتب في هذا الكورس.";
-      statusEl.style.color = "#f38ba8";
+      showStatus("لم يتم العثور على أية كتب في هذا الكورس.", "#f38ba8");
       return;
     }
 
-    statusEl.textContent = `جاري استخراج روابط ${allBookItems.length} كتاب...`;
+    showStatus(`جاري استخراج روابط ${allBookItems.length} كتاب...`);
 
     const resolvedBooks = [];
     for (let i = 0; i < allBookItems.length; i++) {
       const item = allBookItems[i];
-      statusEl.textContent = `جاري تجهيز الكتب... (${i + 1}/${allBookItems.length})`;
+      showStatus(`جاري تجهيز الكتب... (${i + 1}/${allBookItems.length})`);
 
       try {
-        const detailRes = await apiGet(`${apiBaseUrl}/api/sellables/course/${courseId}/sections/${item.sectionId}/sectionables/${item.itemId}`, {
-          'Authorization': `Bearer ${token}`,
-          'Accept': 'application/json'
-        });
-        const detailData = detailRes.data || {};
-        const source = detailData.sectionable?.source || detailData.source;
+        let source = item.source;
+        if (!source) {
+          if (!activeCourseId) throw new Error('No course id for detail request');
+          const detailRes = await apiGet(`${apiBaseUrl}/api/sellables/course/${activeCourseId}/sections/${item.sectionId}/sectionables/${item.itemId}`, {
+            'Authorization': `Bearer ${token}`,
+            'Accept': 'application/json'
+          });
+          const detailData = detailRes.data || {};
+          source = detailData.sectionable?.source || detailData.source;
+        }
 
         if (source) {
           const pdfUrl = source.startsWith('http') ? source : `${apiBaseUrl}/${source}`;
@@ -260,9 +295,9 @@
 
     function populateBooksDropdown(selectedSectionId) {
       bookSelect.innerHTML = '<option value="">اختر الكتاب...</option>';
-      
-      const filtered = selectedSectionId === 'all' 
-        ? resolvedBooks 
+
+      const filtered = selectedSectionId === 'all'
+        ? resolvedBooks
         : resolvedBooks.filter(b => String(b.sectionId) === String(selectedSectionId));
 
       filtered.forEach(b => {
@@ -282,8 +317,11 @@
     sectionSelect.disabled = false;
     populateBooksDropdown('all');
 
-    statusEl.textContent = `جاهز! تم تحميل ${resolvedBooks.length} كتاب.`;
-    statusEl.style.color = '#a6e3a1';
+    if (resolvedBooks.length === 0) {
+      showStatus('تعذر جلب روابط الكتب. قد يكون التوكين منتهياً أو API غير متاح.', '#f38ba8');
+    } else {
+      showStatus(`جاهز! تم تحميل ${resolvedBooks.length} كتاب.`, '#a6e3a1');
+    }
 
     sectionSelect.onchange = (e) => {
       populateBooksDropdown(e.target.value);
@@ -302,10 +340,53 @@
 
       targetBooks.forEach(b => window.open(b.url, '_blank'));
     };
-
-  } catch (err) {
-    console.error("Fetch error:", err);
-    statusEl.textContent = "حدث خطأ أثناء جلب بيانات الكورس.";
-    statusEl.style.color = "#f38ba8";
   }
+
+  manualApply.onclick = async () => {
+    manualMsg.textContent = '';
+    try {
+      const data = parseCourseJson(manualInput.value);
+      manualMsg.textContent = '✅ تم قراءة JSON بنجاح.';
+      manualMsg.style.color = '#a6e3a1';
+      manualDetails.open = false;
+      await loadBooksFromData(data, data.id || activeCourseId);
+    } catch (err) {
+      manualMsg.textContent = '❌ ' + (err.message || String(err));
+      manualMsg.style.color = '#f38ba8';
+    }
+  };
+
+  document.getElementById('close-pdf-menu').onclick = () => container.remove();
+
+  (async () => {
+    if (!initialCourseId) {
+      showStatus("لم يتم العثور على رقم الكورس في الرابط. الصق JSON الكورس يدوياً من الأسفل.", "#f9e2af");
+      manualDetails.open = true;
+      return;
+    }
+
+    try {
+      const res = await apiGet(`${apiBaseUrl}/api/sellables/${initialCourseId}?with_content=1`, {
+        'Authorization': `Bearer ${token}`,
+        'Accept': 'application/json'
+      });
+
+      if (res.status === 401) {
+        showStatus("خطأ 401: التوكين غير صالح أو منتهي الصلاحية. الصق JSON يدوياً من الأسفل إن أردت.", "#f38ba8");
+        manualDetails.open = true;
+        return;
+      }
+      if (!res.ok || !res.data) {
+        showStatus(`خطأ ${res.status || ''}: تعذر جلب بيانات الكورس. يمكنك لصق JSON يدوياً من الأسفل.`, "#f9e2af");
+        manualDetails.open = true;
+        return;
+      }
+
+      await loadBooksFromData(res.data, initialCourseId);
+    } catch (err) {
+      console.error("Fetch error:", err);
+      showStatus("حدث خطأ أثناء جلب بيانات الكورس. يمكنك لصق JSON يدوياً من الأسفل.", "#f9e2af");
+      manualDetails.open = true;
+    }
+  })();
 })();
